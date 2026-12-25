@@ -1,0 +1,15 @@
+# 运行时生成，不入库
+config.json
+cache.json
+__pycache__/
+*.pyc
+
+# 临时截图（README 配图 天气条截图.png 例外入库）
+_*.png
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
