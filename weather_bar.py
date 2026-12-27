@@ -100,7 +100,12 @@ TEXT = {
         "tip_sun": "日出 %s · 日落 %s · %s",
         "det_title": "逐小时预报",
         "det_head": "时间   温度  降雨%  云量%  风速  阵风  露点",
-        "day_moon": "月相",
+        "day_moon": "月相 ",
+        "moon_phases": {
+            "New Moon": "新月", "Waxing Crescent": "蛾眉月", "First Quarter": "上弦月",
+            "Waxing Gibbous": "盈凸月", "Full Moon": "满月", "Waning Gibbous": "亏凸月",
+            "Last Quarter": "下弦月", "Waning Crescent": "残月",
+        },
         "day_rain": "雨", "day_cloud": "云", "day_wind": "风",
         "day_gust": "阵风", "day_dew": "露点",
         "cache_age": "缓存于 %s",
@@ -135,7 +140,8 @@ TEXT = {
         "tip_sun": "Sunrise %s · Sunset %s · %s",
         "det_title": "Hourly forecast",
         "det_head": "Time   Temp  Rain%  Cloud%  Wind  Gust  Dew",
-        "day_moon": "Moon",
+        "day_moon": "Moon ",
+        "moon_phases": {},
         "day_rain": "Rain", "day_cloud": "Cloud", "day_wind": "Wind",
         "day_gust": "Gust", "day_dew": "Dew",
         "cache_age": "cached at %s",
@@ -178,13 +184,13 @@ def acquire_single_instance():
             h = k.CreateMutexW(None, False, "Local\\weather-desktop-single-instance")
             if k.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
                 return None
-            return h
+            return ("mutex", int(h))
         except Exception:
             return object()
     try:
         fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.write(fd, str(os.getpid()).encode())
-        return fd
+        return ("file", fd)
     except FileExistsError:
         return None
     except Exception:
@@ -194,14 +200,16 @@ def acquire_single_instance():
 def release_single_instance(handle):
     if handle is None:
         return
-    if isinstance(handle, int):
-        try:
-            os.close(handle)
-            os.remove(LOCK_FILE)
-        except Exception:
-            pass
-    elif sys.platform == "win32":
-        ctypes.windll.kernel32.ReleaseMutex(handle)
+    if isinstance(handle, tuple):
+        kind, value = handle
+        if kind == "mutex":
+            ctypes.windll.kernel32.ReleaseMutex(value)
+        elif kind == "file":
+            try:
+                os.close(value)
+                os.remove(LOCK_FILE)
+            except Exception:
+                pass
 
 
 def location_for(city, lang):
@@ -237,7 +245,12 @@ def fetch_weather(city, unit, lang="zh"):
                 return data, domain, None
             last_err = "empty response"
         except urllib.error.HTTPError as e:
-            if e.code == 500 or e.code == 404:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "replace").strip().lower()
+            except Exception:
+                pass
+            if (e.code == 500 or e.code == 404) and "location not found" in body:
                 return None, None, "not_found"
             last_err = "HTTP %s" % e.code
         except Exception as e:
@@ -296,8 +309,9 @@ def describe(data, unit, lang="zh"):
     ) + "\n"
     try:
         astro = data["weather"][0]["astronomy"][0]
+        moon = astro.get("moon_phase", "")
         tip += t["tip_sun"] % (astro.get("sunrise", "?"), astro.get("sunset", "?"),
-                              astro.get("moon_phase", "")) + "\n"
+                              t["moon_phases"].get(moon, moon)) + "\n"
     except Exception:
         pass
     for d in data.get("weather", [])[:3]:
@@ -324,11 +338,12 @@ def build_pages(data, unit="C", lang="zh"):
     for day in data.get("weather", [])[:3]:
         date = day.get("date", "")
         astro = (day.get("astronomy") or [{}])[0]
+        moon = astro.get("moon_phase", "?")
         pages.append("%s  %s~%s°%s  ☀%s~%s  ☾%s~%s  %s%s" % (
             date, day.get("mintemp" + unit, "?"), day.get("maxtemp" + unit, "?"), unit,
             astro.get("sunrise", "?"), astro.get("sunset", "?"),
             astro.get("moonrise", "?"), astro.get("moonset", "?"),
-            t["day_moon"], astro.get("moon_phase", "?"),
+            t["day_moon"], t["moon_phases"].get(moon, moon),
         ))
         auto.append(len(pages) - 1)
         for h in day.get("hourly", []):
@@ -472,6 +487,7 @@ class WeatherBar:
         lbl = tk.Label(win, text=self.tip, justify="left", bg="#2b2d31", fg="#e8eaed",
                        font=("Segoe UI", 9), padx=10, pady=8, bd=1, relief="solid")
         lbl.pack()
+        win.update_idletasks()
         self.tip_win = win
         x = self.root.winfo_rootx()
         y = self.root.winfo_rooty() - win.winfo_reqheight() - 6
@@ -813,13 +829,14 @@ class WeatherBar:
         tk.Button(win, text="OK", command=win.destroy).pack(pady=(0, 10))
         win.bind("<Escape>", lambda e: win.destroy())
 
-    def refresh(self, manual=False, quiet=False):
-        # 请求中若用户切换了城市/单位/语言，取消旧请求并重发（generation 机制）
+    def refresh(self, manual=False):
+        # 请求中若用户再次点击，作废旧请求并立刻发新请求；旧请求回来会被 generation 挡掉
         if self.busy:
             if manual:
                 self._generation += 1
-                self.after(1, lambda: self.refresh(manual=True, quiet=quiet))
-            return
+                self.busy = False
+            else:
+                return
         self.busy = True
         gen = self._generation
         if manual:
@@ -861,10 +878,14 @@ class WeatherBar:
             return
         t = TEXT[lang]
         self.busy = False
-        self._generation += 1
-        self._update_tip()
-        self.apply(self.pages, self.auto_pages, self.pages[0], None, "", False, False, gen)
+        pages, auto = build_pages(self.data, self.cfg["unit"], lang)
+        if self.domain == "cache" and self.data:
+            pages[0] += "  " + t["cached"]
+        self.apply(pages, auto, pages[0], None, "", False, False, gen)
+        # 无效城市不保留在配置里，避免每次刷新都弹窗、也避免一直显示旧缓存
         if city:
+            self.cfg["city"] = ""
+            save_json(DATA_FILE, self.cfg)
             self._notify(t["city_title"], t["city_invalid"] % city)
 
     def _refresh_failed(self, manual, gen, err):
@@ -906,7 +927,6 @@ class WeatherBar:
 
             self.root.after(2500, restore)
         self._update_tip()
-        self.tip = tip
         self.busy = False
         self._resize()
         self._restart_timer()
@@ -916,10 +936,10 @@ class WeatherBar:
         self.root.after(REFRESH_MS, self.loop)
 
     def _request_config_change(self):
-        """让进行中的旧请求作废，然后立刻按新配置刷新。"""
+        """让进行中的旧请求作废，立刻放下 busy 并按新配置刷新。"""
         self._generation += 1
-        if not self.busy:
-            self.refresh()
+        self.busy = False
+        self.refresh()
 
     def ask_city(self):
         t = TEXT[self.cfg["lang"]]
