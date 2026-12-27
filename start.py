@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """weather-desktop 启动器：以无控制台方式拉起 weather_bar.py。
 
-双击本文件即可启动；也会在右键菜单「开机自启动」时使用。
+双击本文件即可启动；右键菜单「开机自启动」也会创建指向本文件的快捷方式。
 """
 import os
 import subprocess
